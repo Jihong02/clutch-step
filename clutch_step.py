@@ -140,3 +140,159 @@ def sweep_ball(x, y, dx, dy, rect):
     return min((hit for hit in candidates if hit is not None), default=None)
 
 
+# 게임 규칙만 관리한다. 하드웨어 없이 입력과 시간을 넘겨 테스트할 수 있다.
+class Game:
+    def __init__(self, rng=None, *, fake_enabled=True):
+        self.rng = rng or random.Random()
+        self.fake_enabled = fake_enabled
+        self.phase = Phase.TITLE
+        self.score = 0
+        self.index = 0
+        self.result = ""
+
+    def begin_game(self):
+        # 다섯 위치를 각각 두 번 사용한다. 두 묶음의 경계에서도 같은 위치가 연속되지 않게 한다.
+        first, second = list(SPOTS), list(SPOTS)
+        self.rng.shuffle(first)
+        self.rng.shuffle(second)
+        if first[-1] == second[0]:
+            second[0], second[1] = second[1], second[0]
+        self.spots = first + second
+        self.score = self.index = 0
+        self.begin_attempt()
+
+    # 위치, 각도, 타이머, 공, 수비와 페이크 사용 여부를 새 슛에 맞게 초기화한다.
+    def begin_attempt(self):
+        self.x, self.left, self.right = self.spots[self.index]
+        self.defender = Defender(self.x + 43)
+        self.angle = 57.0
+        self.time_left = TIME_LIMIT
+        self.charge = 0.0
+        self.fake_left = 0.0
+        self.fake_used = False
+        self.ball = None
+        self.result = ""
+        self.phase = Phase.READY
+
+    @property
+    def power(self):
+        # 버튼을 누른 시간을 삼각파로 변환해 힘이 0 → 1 → 0으로 반복되게 한다.
+        return 1 - abs((self.charge / GAUGE_UP) % 2 - 1)
+
+    @property
+    def hand(self):
+        # 페이크 중에 손이 올라갔다 내려오도록 한다. 동작 시작과 끝에서는 손이 원래 높이에 있다.
+        lift = 8 * math.sin(math.pi * self.fake_left / FAKE_DURATION)
+        return self.x + 11, FLOOR - 43 - lift
+
+    def shoot(self):
+        angle = math.radians(self.angle)
+        # 게이지 값으로 발사 속도를 정한다. 위쪽으로 발사하므로 초기 y속도는 음수다.
+        speed = MIN_SPEED + self.power * (MAX_SPEED - MIN_SPEED)
+        self.ball = Ball(*self.hand, speed * math.cos(angle), -speed * math.sin(angle))
+        self.defender.react()
+        self.phase = Phase.FLIGHT
+
+    # 결과를 확정하고 상태를 전환해 같은 공이 두 번 득점하지 않게 한다.
+    def finish(self, result):
+        self.result = result
+        if result == "BUCKET":
+            self.score += 2
+        self.phase = Phase.RESULT
+
+    def update(self, dt, held=frozenset(), pressed=frozenset(), released=frozenset()):
+        # held는 누르고 있는 입력, pressed와 released는 이번 갱신에서 새로 감지한 눌림과 뗌이다.
+        if self.phase == Phase.TITLE:
+            if "a" in pressed:
+                self.begin_game()
+        elif self.phase == Phase.FINAL:
+            if "a" in pressed:
+                self.phase = Phase.TITLE
+        elif self.phase == Phase.RESULT:
+            if "a" in pressed:
+                self.index += 1
+                if self.index == len(self.spots):
+                    self.phase = Phase.FINAL
+                else:
+                    self.begin_attempt()
+        elif self.phase == Phase.FLIGHT:
+            # 비행 시간을 잘게 나눠 공의 곡선 경로와 움직이는 수비를 함께 계산한다.
+            while dt > 0 and self.phase == Phase.FLIGHT:
+                step = min(1 / 240, dt)
+                self.defender.update(step, self.x)
+                self.flight(step)
+                dt -= step
+        else:
+            # 타이머는 준비나 충전 중에 줄어든다. 이미 날아가는 공은 끝까지 판정한다.
+            self.time_left = max(0, self.time_left - dt)
+            if not self.time_left:
+                self.finish("TIME UP")
+                return
+            self.defender.update(dt, self.x)
+            self.fake_left = max(0, self.fake_left - dt)
+            # 충전 중에는 위치와 각도를 고정한다. A를 놓을 때 현재 게이지로 발사한다.
+            if self.phase == Phase.CHARGE:
+                self.charge += dt
+                if "a" in released:
+                    self.shoot()
+                return
+            # 페이크 모션이 끝날 때까지 이동이나 새 슛 입력을 받지 않는다.
+            if self.fake_left:
+                return
+            if "a" in pressed:
+                self.charge = 0
+                self.phase = Phase.CHARGE
+            elif self.fake_enabled and "b" in pressed and not self.fake_used:
+                self.fake_used = True
+                self.fake_left = FAKE_DURATION
+                self.defender.react()
+            else:
+                directions = held.intersection({"left", "right", "up", "down"})
+                if len(directions) == 1:
+                    action = next(iter(directions))
+                    if action in {"left", "right"}:
+                        move = (1 if action == "right" else -1) * 43 * dt
+                        # 시작 위치별 이동 구역을 적용하고 수비와 겹치지 않도록 오른쪽 한계를 정한다.
+                        limit = min(self.right, self.defender.x - 19)
+                        self.x = max(self.left, min(limit, self.x + move))
+                    else:
+                        change = (1 if action == "up" else -1) * 43 * dt
+                        self.angle = max(40, min(75, self.angle + change))
+
+    def flight(self, dt):
+        ball = self.ball
+        dx = ball.vx * dt
+        # 한 구간에서의 평균 y속도에 경과 시간을 곱해 공의 이동량을 구한다.
+        dy = (ball.vy + GRAVITY * dt / 2) * dt
+        # 충돌과 득점이 같은 구간에서 일어날 수 있으므로, 사건을 모아 가장 먼저 발생한 것만 적용한다.
+        events = []
+        for result, boxes in (("BLOCKED", self.defender.boxes()), ("RIM OUT", RIM),
+                              ("BACKBOARD", (BOARD,))):
+            for rect in boxes:
+                t = sweep_ball(ball.x, ball.y, dx, dy, rect)
+                if t is not None:
+                    events.append((t, result))
+        # 공 중심이 아래로 림 높이를 지날 때만 득점을 검사한다. 림 양쪽에 공 반지름만큼 여유를 둔다.
+        if dy > 0 and ball.y < RIM_Y <= ball.y + dy:
+            t = (RIM_Y - ball.y) / dy
+            rim_x = ball.x + t * dx
+            if RIM_LEFT + 2 + RADIUS <= rim_x <= RIM_RIGHT - 2 - RADIUS:
+                events.append((t, "BUCKET"))
+        if dy > 0 and ball.y + dy >= FLOOR - RADIUS:
+            t = max(0, (FLOOR - RADIUS - ball.y) / dy)
+            events.append((t, "SHORT" if ball.x + t * dx < RIM_LEFT else "LONG"))
+        if dx > 0 and ball.x + dx >= SIZE + RADIUS:
+            events.append(((SIZE + RADIUS - ball.x) / dx, "OUT OF BOUNDS"))
+        if dy < 0 and ball.y + dy <= HUD - RADIUS:
+            events.append(((HUD - RADIUS - ball.y) / dy, "OUT OF BOUNDS"))
+        if events:
+            t, result = min(events, key=lambda event: event[0])
+            ball.x += dx * t
+            ball.y += dy * t
+            self.finish(result)
+        else:
+            ball.x += dx
+            ball.y += dy
+            ball.vy += GRAVITY * dt
+
+
