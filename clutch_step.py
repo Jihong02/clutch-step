@@ -40,6 +40,55 @@ class Phase(Enum):
 
 
 @dataclass
+# 수비의 접근, 반응 대기, 블록 점프, 착지 후 회복 상태를 관리한다.
+class Defender:
+    x: float
+    state: str = "approach"
+    remaining: float = 0.0
+
+    REACTION = 0.13
+    JUMP_TIME = 0.64
+    RECOVERY = 0.68
+    JUMP_HEIGHT = 30
+    SPEED = 31
+
+    # 발사나 페이크가 들어와도 접근 상태일 때만 점프 예약을 시작한다.
+    def react(self):
+        if self.state == "approach":
+            self.state, self.remaining = "reaction", self.REACTION
+
+    def update(self, dt, player_x):
+        # 한 프레임에 상태가 바뀌면 남은 시간을 다음 상태에 이어서 적용한다.
+        while self.state != "approach" and dt >= self.remaining:
+            dt -= self.remaining
+            self.state, self.remaining = {
+                "reaction": ("jump", self.JUMP_TIME),
+                "jump": ("recover", self.RECOVERY),
+                "recover": ("approach", 0),
+            }[self.state]
+        if self.state == "approach":
+            # 선수 앞 목표 간격으로 접근한다. 이동량을 제한해 목표 지점을 지나치지 않게 한다.
+            gap = player_x + HOLD_DISTANCE - self.x
+            self.x += math.copysign(min(abs(gap), self.SPEED * dt), gap)
+        else:
+            self.remaining -= dt
+
+    # 몸과 머리는 항상 판정에 포함하고, 블록 팔은 점프 중에만 추가한다.
+    def boxes(self):
+        lift = 0
+        if self.state == "jump":
+            # 점프 진행도를 0~1로 환산하고, 포물선으로 발 높이를 계산한다.
+            portion = self.remaining / self.JUMP_TIME
+            lift = 4 * self.JUMP_HEIGHT * portion * (1 - portion)
+        foot = FLOOR - lift
+        boxes = [(self.x - 7, foot - 34, self.x + 7, foot),
+                 (self.x - 5, foot - 44, self.x + 5, foot - 32)]
+        if self.state == "jump":
+            boxes.append((self.x - 8, foot - 58, self.x - 3, foot - 30))
+        return boxes
+
+
+@dataclass
 # 공의 중심 좌표와 두 축의 속도를 저장한다.
 class Ball:
     x: float
