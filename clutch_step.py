@@ -296,3 +296,179 @@ class Game:
             ball.vy += GRAVITY * dt
 
 
+# Pillow로 그린 RGB 프레임을 ST7789 LCD에 전송한다.
+class TFT:
+    def __init__(self, lcd):
+        from PIL import Image, ImageChops, ImageDraw, ImageFont
+        self.Image, self.Chops, self.Draw = Image, ImageChops, ImageDraw.Draw
+        self.lcd = lcd
+        self.previous = None
+        self.was_menu = None
+        self.fonts = {}
+        for size in (10, 12, 14, 23, 29):
+            try:
+                face = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", size)
+            except OSError:
+                face = ImageFont.load_default(size=size)
+            self.fonts[size] = face
+        # 움직이지 않는 코트와 골대를 미리 그려 매 프레임 배경으로 복사한다.
+        self.court = Image.new("RGB", (SIZE, SIZE), "#102824")
+        draw = self.Draw(self.court)
+        draw.rectangle((0, HUD, 239, FLOOR), fill="#193e37")
+        for y in range(46, 193, 21):
+            draw.line((0, y, 239, y), fill="#25473e")
+        draw.rectangle((0, FLOOR, 239, FOOTER - 1), fill="#9f6545")
+        draw.line((0, FLOOR, 239, FLOOR), fill="#edab70", width=2)
+        draw.line((173, FLOOR + 6, 218, FLOOR + 6), fill="#e8ab78", width=2)
+        draw.line((226, 120, 226, FLOOR), fill="#426d66", width=3)
+        for x in (RIM_LEFT + 1, 202, RIM_RIGHT - 4):
+            draw.line((x, RIM_Y + 2, 201 + (x - 193) // 3, RIM_Y + 15), fill="#97b6a6")
+        draw.line((199, RIM_Y + 15, 208, RIM_Y + 15), fill="#97b6a6")
+        draw.rectangle(BOARD, fill="#f2e9c8")
+        for rect in RIM:
+            draw.rectangle(rect, fill="#ff9163")
+
+    def text(self, draw, xy, text, size=12, color="#e9eed7", anchor="la"):
+        draw.text(xy, text, fill=color, font=self.fonts[size], anchor=anchor)
+
+    def card(self, draw, x, y, rect, upper, middle, lower):
+        draw.rounded_rectangle(rect, radius=12, fill="#102c27", outline="#6d9d84", width=2)
+        width = rect[2] - rect[0] - 14
+        size = next(size for size in (29, 23, 14)
+                    if draw.textlength(upper, font=self.fonts[size]) <= width)
+        self.text(draw, (x, y), upper, size, "#ffd276", "mm")
+        self.text(draw, (x, y + 32), middle, 12, anchor="mm")
+        self.text(draw, (x, y + 55), lower, 10, "#a4d8b1", "mm")
+
+    def draw_athlete(self, draw, x, foot, facing, pose, hand=None):
+        """Draw a side-view player anchored at the same feet as the game physics."""
+        defender = facing < 0
+        jersey, trim, shorts = ("#bc493a", "#ffc49e", "#703439") if defender else (
+            "#237e72", "#b7efe2", "#194944")
+        skin, shade = ("#c88459", "#905840") if defender else ("#e5aa7d", "#a96751")
+        jumping = pose == "block"
+        crouch = 3 if pose in {"guard", "charge"} else 0
+
+        # 발 기준 관절 좌표를 화면 좌표로 옮긴다. 얼굴 방향에 맞춰 좌우를 뒤집는다.
+        def points(*joints):
+            return [(round(x + facing * px), round(foot + py)) for px, py in joints]
+
+        def limb(color, width, *joints):
+            draw.line(points(*joints), fill=color, width=width, joint="curve")
+
+        def patch(color, *corners):
+            draw.polygon(points(*corners), fill=color)
+
+        # 그림자는 바닥에 두고 신체만 이동시켜 점프 높이를 표현한다.
+        draw.ellipse((x - 9, FLOOR - 2, x + 9, FLOOR + 2), fill="#80543e")
+        # 뒤쪽 다리를 먼저 그리고 앞쪽 다리와 유니폼을 위에 그린다.
+        near_foot = (3, -2)
+        far_foot = (-3, -3) if jumping else (-6, -2)
+        limb(shade, 4, (-3, -15 + crouch), (-5, -8), far_foot)
+        limb("#c7c9bc", 3, far_foot, (far_foot[0] + 2, far_foot[1]))
+        limb(skin, 4, (2, -15 + crouch), (5, -8), near_foot)
+        limb("#f1eee0", 3, near_foot, (6, -2))
+        patch(shorts, (-5, -20 + crouch), (4, -20 + crouch),
+              (5, -12 + crouch), (-5, -12 + crouch))
+        limb(trim, 1, (4, -18 + crouch), (4, -13 + crouch))
+
+        limb(shade, 4, (0, -33), (0, -28))
+        limb(shade, 3, (-3, -29 + crouch), (-6, -23), (-3, -19))
+        patch(jersey, (-4, -31 + crouch), (4, -30 + crouch),
+              (4, -20 + crouch), (-5, -19 + crouch))
+        limb(trim, 1, (-4, -30 + crouch), (-4, -22 + crouch))
+        limb(trim, 1, (0, -27 + crouch), (2, -27 + crouch), (0, -23 + crouch))
+        draw.ellipse((x - 4, foot - 43, x + 4, foot - 34), fill=skin)
+        patch("#2f2425", (-4, -41), (-2, -44), (2, -44),
+              (4, -42), (2, -40), (-4, -39))
+        patch(skin, (3, -40), (5, -38), (3, -37))
+        draw.point(points((2, -39))[0], fill="#2f2425")
+
+        # 공을 잡을 때는 공 가까이에 손을 배치한다. 그 외에는 자세에 맞는 위치를 사용한다.
+        if hand is not None:
+            wrist = (facing * (hand[0] - x), hand[1] - foot)
+        elif jumping:
+            wrist = (5, -57)
+        else:
+            wrist = (7, -28)
+        elbow = (5, -40) if jumping or pose in {"fake", "release"} else (7, -24 + crouch)
+        limb(skin, 3, (2, -29 + crouch), elbow, wrist)
+        wx, wy = points(wrist)[0]
+        draw.ellipse((wx - 1, wy - 2, wx + 1, wy + 1), fill=skin)
+
+    def draw_game(self, game, frame):
+        draw = self.Draw(frame)
+        draw.line((game.left, FLOOR + 11, game.right, FLOOR + 11), width=3, fill="#ffd276")
+        for edge in (game.left, game.right):
+            draw.line((edge, FLOOR + 7, edge, FLOOR + 13), fill="#ffd276")
+
+        # 수비 충돌 영역에서 발 높이를 가져와 화면과 물리의 점프 높이를 맞춘다.
+        defender = game.defender
+        self.draw_athlete(draw, defender.x, defender.boxes()[0][3], -1,
+                          "block" if defender.state == "jump" else "guard")
+        x = game.x
+        if game.ball:
+            bx, by = game.ball.x, game.ball.y
+            self.draw_athlete(draw, x, FLOOR, 1, "release", (x + 9, FLOOR - 47))
+        else:
+            bx, by = game.hand
+            pose = "fake" if game.fake_left else "charge" if game.phase == Phase.CHARGE else "aim"
+            self.draw_athlete(draw, x, FLOOR, 1, pose, (bx - 2, by + 2))
+            angle = math.radians(game.angle)
+            tx, ty = bx + 18 * math.cos(angle), by - 18 * math.sin(angle)
+            draw.line((bx, by, tx, ty), fill="#f1e7a3", width=2)
+            draw.line((tx - 5, ty, tx, ty, tx, ty + 5), fill="#f1e7a3", width=2)
+        draw.ellipse((bx - RADIUS, by - RADIUS, bx + RADIUS, by + RADIUS),
+                     fill="#ffae58", outline="#8d4a31")
+        draw.line((bx - 2, by + 2, bx + 2, by - 2), fill="#713c25")
+
+        draw.rectangle((0, 0, 239, HUD - 1), fill="#0e211e")
+        self.text(draw, (7, 5), f"PTS {game.score:02}", 14, "#ffd276")
+        self.text(draw, (119, 5), f"SHOT {game.index + 1:02}/{len(game.spots):02}",
+                  12, anchor="ma")
+        self.text(draw, (233, 5), f"{game.time_left:3.1f}s", 14,
+                  "#ff987d" if game.time_left < 2 else "#e9eed7", "ra")
+        draw.rectangle((0, FOOTER, 239, 239), fill="#0e211e")
+        self.text(draw, (7, 220), f"{game.angle:.0f} DEG", 12)
+        draw.rounded_rectangle((64, 222, 169, 233), radius=4, fill="#34534a")
+        power = game.power if game.phase in {Phase.CHARGE, Phase.FLIGHT, Phase.RESULT} else 0
+        if power:
+            draw.rectangle((67, 225, 67 + round(98 * power), 230), fill="#ffd276")
+        if game.phase == Phase.CHARGE:
+            self.text(draw, (233, 220), "RELEASE A", 10, "#ffd276", "ra")
+        elif game.fake_enabled:
+            self.text(draw, (233, 220), "FAKE USED" if game.fake_used else "B: FAKE",
+                      10, "#ff9e83" if game.fake_used else "#a4d8b1", "ra")
+        if game.phase == Phase.RESULT:
+            label = "+2 POINTS" if game.result == "BUCKET" else "0 POINTS"
+            self.card(draw, 120, 73, (6, 46, 233, 147), game.result, label,
+                      "A: FINAL SCORE" if game.index + 1 == len(game.spots) else "A: NEXT SHOT")
+
+    def render(self, game):
+        frame = self.court.copy()
+        draw = self.Draw(frame)
+        menu = game.phase in {Phase.TITLE, Phase.FINAL}
+        if game.phase == Phase.TITLE:
+            self.card(draw, 120, 85, (5, 55, 234, 169), "CLUTCH STEP",
+                      "Aim  /  Hold A  /  Release",
+                      "B: FAKE     A: START" if game.fake_enabled else "A: START")
+        elif game.phase == Phase.FINAL:
+            self.card(draw, 120, 85, (7, 55, 232, 169), f"{game.score} / 20",
+                      f"MADE {game.score // 2} OF 10", "A: TITLE")
+        else:
+            self.draw_game(game, frame)
+        # 처음이나 메뉴 전환 때는 전체 화면을 보내고, 평소에는 이전 프레임과 달라진 부분만 전송한다.
+        if self.previous is None or self.was_menu != menu:
+            self.lcd.image(frame, rotation=180)
+        else:
+            for top, bottom in ((0, HUD), (HUD, FOOTER), (FOOTER, SIZE)):
+                area = (0, top, SIZE, bottom)
+                dirty = self.Chops.difference(self.previous.crop(area), frame.crop(area)).getbbox()
+                if dirty:
+                    x0, y0, x1, y1 = dirty
+                    # 구간 내부 좌표를 전체 이미지 좌표로 바꾼다. 아래 호출에서 LCD의 180도 회전에 맞춰 전송 위치도 바꾼다.
+                    patch = frame.crop((x0, top + y0, x1, top + y1))
+                    self.lcd.image(patch, rotation=180, x=SIZE - x1, y=SIZE - top - y1)
+        self.previous, self.was_menu = frame, menu
+
+
