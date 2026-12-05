@@ -472,3 +472,79 @@ class TFT:
         self.previous, self.was_menu = frame, menu
 
 
+# GPIO 상태를 읽어 버튼의 유지, 눌림, 뗌을 구분한다.
+class Controls:
+    def __init__(self, pins):
+        self.pins = pins
+        self.stable = set()
+        self.pending = {}
+
+    def poll(self, now):
+        pressed, released = set(), set()
+        for name, pin in self.pins.items():
+            # 입력 값이 LOW일 때 눌린 것으로 처리한다.
+            down = not pin.value
+            if down == (name in self.stable):
+                self.pending.pop(name, None)
+            # 신호가 24ms 동안 같은 상태를 유지해야 입력을 확정해 접점 떨림을 줄인다.
+            elif now - self.pending.setdefault(name, now) >= 0.024:
+                self.pending.pop(name)
+                if down:
+                    self.stable.add(name)
+                    pressed.add(name)
+                else:
+                    self.stable.remove(name)
+                    released.add(name)
+        return self.stable, pressed, released
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--week", type=int, choices=(2, 3), default=3,
+                        help="2: basic defense, 3: add the B-button pump fake (default)")
+    args = parser.parse_args()
+
+    # 실행할 때만 장치 모듈을 불러와 라즈베리파이 없는 환경에서도 게임 로직을 테스트할 수 있게 한다.
+    import board
+    import digitalio
+    from adafruit_rgb_display.st7789 import ST7789
+
+    # 종료와 예외 발생 때 백라이트를 끄고 SPI 및 GPIO 자원을 정리한다.
+    with ExitStack() as stack:
+        spi = stack.enter_context(board.SPI())
+        dc = stack.enter_context(digitalio.DigitalInOut(board.D25))
+        backlight = stack.enter_context(digitalio.DigitalInOut(board.D26))
+        backlight.switch_to_output(value=True)
+        stack.callback(setattr, backlight, "value", False)
+        # SPI 24MHz로 240×240 패널을 구동한다. y_offset은 화면을 쓰기 시작할 컨트롤러 메모리의 행이다.
+        lcd = ST7789(spi, cs=None, dc=dc, rst=None, baudrate=24_000_000,
+                     width=SIZE, height=SIZE, y_offset=80)
+        pins = {}
+        game = Game(fake_enabled=args.week == 3)
+        for name, number in PINS.items():
+            if name == "b" and not game.fake_enabled:
+                continue
+            pin = stack.enter_context(digitalio.DigitalInOut(getattr(board, f"D{number}")))
+            pin.switch_to_input()
+            pins[name] = pin
+        display, controls = TFT(lcd), Controls(pins)
+        display.render(game)
+        print("Clutch Step ready", flush=True)
+        # 시스템 시각 변경의 영향을 받지 않는 단조 시계로 경과 시간을 측정한다.
+        last = last_draw = time.monotonic()
+        while True:
+            now = time.monotonic()
+            game.update(now - last, *controls.poll(now))
+            last = now
+            # 입력과 물리 갱신을 화면 전송과 분리하고 LCD 전송을 최대 초당 24회로 제한한다.
+            if now - last_draw >= 1 / 24:
+                display.render(game)
+                last_draw = now
+            time.sleep(0.006)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
